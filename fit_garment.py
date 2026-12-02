@@ -135,9 +135,15 @@ def refine(scale, t_):
     X_ = scale * Vn + t_
     d, j = tree_core.query(X_[g_core]); k = core[j]
     inside = ((X_[g_core] - T[k]) * body_n[k]).sum(1) < -0.005
-    return np.percentile(d, 60) + 2.0 * inside.mean(), X_
+    # And the body wrapped: a share of rays out from the core's skin that meet the cloth within ENCLOSE.
+    # Scored on hugging alone, a hooded jacket matched without its settings came out at 0.78 of its size
+    # round the hips (CLOTHES-ISSUES.md, issue 15).
+    wrapped = np.isfinite(garments._ray_hits(T[probe] + 0.01 * body_n[probe], body_n[probe], X_[F], ENCLOSE)).mean()
+    return np.percentile(d, 60) + 2.0 * inside.mean() + float(os.environ.get("FIT_WRAP_W", 3.0)) * (1.0 - wrapped), X_
 
 
+ENCLOSE = 1.0                                                      # dm: cloth this far off the skin still wraps it
+probe = np.random.default_rng(0).choice(core, min(len(core), 300), replace=False)
 centre = T[core].mean(0)
 starts = []
 for f in ([args.scale] if args.scale else np.geomspace(0.45, 1.15, 12)):    # crop tops and minis cover less than the part's height
@@ -169,6 +175,8 @@ print(f"scale {s:.3f} (from height {s_height:.3f}); torso score {score:.3f}")
 angle, bend, posed_m = 0.0, 0.0, garments.skinning_matrices(skel, {})
 if args.kind in ("top", "full") and (~g_core).sum() > 50:
     sleeve = X[~g_core & (X[:, 1] > np.percentile(X[:, 1], 30))]
+    upper_lower = np.array([dominant[i].startswith(("upperarm", "lowerarm")) for i in arm])
+    arm_probe = np.random.default_rng(1).choice(arm[upper_lower], min(int(upper_lower.sum()), 240), replace=False)
     def arm_fit(a, b, fwd):
         """Arms `a` below horizontal, elbows bent `b` further down and `fwd` forward (in the upper
         arm's frame: MakeHuman's own arms-down rest reaches its forearms ~46 degrees forward)."""
@@ -178,7 +186,20 @@ if args.kind in ("top", "full") and (~g_core).sum() > 50:
                                           * Rotation.from_euler("z", -b * sg, degrees=True)).as_quat().tolist()
         m_ = garments.skinning_matrices(skel, pose)
         P_ = garments.deform(T[arm], joints[arm], weights[arm], m_)
-        return float(np.median(cKDTree(P_).query(sleeve)[0])), m_
+        # And the arm wrapped: rays straight out from the arm's skin meet the sleeve within 8 cm. On the
+        # gap alone, the suit's sleeves were matched lying beside its arms, not round them.
+        Q = garments.deform(T[arm_probe], joints[arm_probe], weights[arm_probe], m_)
+        heads = {b: garments.deform(skel.heads[[skel.names.index(b)]], np.array([[skel.names.index(b)]]), np.ones((1, 1)), m_)[0]
+                 for b in ("upperarm01.L", "lowerarm01.L", "wrist.L", "upperarm01.R", "lowerarm01.R", "wrist.R")}
+        axis = np.zeros_like(Q); best = np.full(len(Q), np.inf)
+        for side in "LR":
+            for a_, b_ in (("upperarm01", "lowerarm01"), ("lowerarm01", "wrist")):
+                p0, p1 = heads[f"{a_}.{side}"], heads[f"{b_}.{side}"]; ab = p1 - p0
+                u = np.clip(((Q - p0) @ ab) / (ab @ ab), 0, 1); q_ = p0 + u[:, None] * ab; d_ = np.linalg.norm(Q - q_, axis=1)
+                c_ = d_ < best; best[c_], axis[c_] = d_[c_], q_[c_]
+        out_ = (Q - axis) / np.maximum(np.linalg.norm(Q - axis, axis=1, keepdims=True), 1e-9)
+        wrapped = np.isfinite(garments._ray_hits(Q + 0.01 * out_, out_, X[F], 0.8)).mean()
+        return float(np.median(cKDTree(P_).query(sleeve)[0])) + (1.0 - wrapped), m_
     if args.arms is not None:
         grid = [(arm_fit(args.arms, b, f), args.arms, b, f) for b in range(-10, 41, 6) for f in range(-20, 61, 10)]
     else:
@@ -188,7 +209,7 @@ if args.kind in ("top", "full") and (~g_core).sum() > 50:
              for f in (f0 - 10, f0, f0 + 10)]
     if os.environ.get("FIT_GRID"): print("best arm fits:", [(round(r[0][0], 3), r[1], r[2], r[3]) for r in sorted(grid, key=lambda r: r[0][0])[:8]])
     (fit_d, posed_m), angle, bend, fwd = min(grid, key=lambda r: r[0][0])
-    print(f"garment arms {angle} degrees below horizontal, elbows {bend} down and {fwd} forward; sleeve to arm {fit_d * 100:.1f} mm")
+    print(f"garment arms {angle} degrees below horizontal, elbows {bend} down and {fwd} forward; score {fit_d:.3f} (gap in dm + share of the arm not wrapped)")
 if args.legs:
     # Trousers modelled with the legs straight down; our T-pose stands with them apart. Each upper leg
     # turned in about z until our legs sit in the trouser legs, along with the arms found above.
@@ -209,6 +230,8 @@ if args.legs:
     (leg_d, posed_m), leg_angle = min(fits, key=lambda r: r[0][0])
     print(f"legs turned {leg_angle:+.1f} degrees about z; trousers to legs {leg_d * 100:.1f} mm (straight {fits[10][0][0] * 100:.1f})")
 P = garments.deform(T, joints, weights, posed_m)
+if os.environ.get("FIT_PLACE"):    # garment_fit.py: the download as placed, and the body posed under it
+    np.savez(os.environ["FIT_PLACE"], X=X, P=P, M=posed_m, F=F, part=part_of)
 print(f"placed: mean gap to the body {np.mean(cKDTree(P[body_idx]).query(X)[0]) * 100:.1f} mm")
 
 # --hem: cut straight across at that height on our body, keeping what is above (a skirt modelled longer
@@ -324,6 +347,7 @@ if angle > 30 and args.kind in ("top", "full") and not os.environ.get("FIT_NOSEG
         shifts = np.array(shifts); sh_u = np.stack([np.interp(u[m_], mids, shifts[:, c]) for c in range(3)], 1)
         print(f"sleeve {side} centred on the arm: shift {np.linalg.norm(shifts, axis=1).round(2).tolist()}")
         X = X.copy(); X[m_] += shift_a[m_, None] * sh_u
+if os.environ.get("FIT_PLACE"): np.save(os.environ["FIT_PLACE"] + ".sleeve.npy", sleeve_a)   # garment_fit.py: the sleeves, walked from the cuff
 on_arm_b = arm_share > 0.5
 ja, wa = garments.transfer_weights(X, P[body_idx[on_arm_b[body_idx]]], joints[body_idx[on_arm_b[body_idx]]],
                                    weights[body_idx[on_arm_b[body_idx]]], len(skel), normals=(gn, pn[body_idx[on_arm_b[body_idx]]]))
@@ -485,6 +509,7 @@ for mname in names:
     idx = np.unique(F[keep_f]); remap = -np.ones(len(XT), int); remap[idx] = np.arange(len(idx))   # only vertices still in a triangle
     Fm = remap[F[keep_f]]
     material = pieces[ks[0]][1].visual.material
+    if os.environ.get("FIT_PLACE"): np.save(out / f"{args.name if len(names) == 1 else args.name + '_' + ''.join(c if c.isalnum() else '_' for c in mname).strip('_').lower()}.idx.npy", idx)
     tag = args.name if len(names) == 1 else f"{args.name}_{''.join(c if c.isalnum() else '_' for c in mname).strip('_').lower()}"
     diff = save_map(getattr(material, "baseColorTexture", None) or getattr(material, "image", None), f"{tag}_diffuse.png")
     nrm = save_map(getattr(material, "normalTexture", None), f"{tag}_normal.png")
